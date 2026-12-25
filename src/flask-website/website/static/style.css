@@ -29,7 +29,7 @@ body {
 .dashboard-image {
   width: 100%;
   min-height: 320px;
-  object-fit: cover;
+  object-fit: contain;
   background: #e9ecef;
 }
 

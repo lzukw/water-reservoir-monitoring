@@ -125,6 +125,25 @@ sudo apt update
 sudo apt install -y python3-redis python3-opencv python3-croniter python3-flask python3-openpyxl
 ```
 
+**Alternatively with `uv`**:
+
+Install `uv` according to [uv Documentation](https://docs.astral.sh/uv/getting-started/installation/#standalone-installer). For example:
+
+```sh
+curl -LsSf https://astral.sh/uv/install.sh | sh
+```
+
+Then install the python-libraries with `uv`:
+
+```sh
+cd /home/pi/water-reservoir-monitoring
+uv venv --system-site-packages
+uv snyc
+```
+
+*Note*: System-site-Packages are necessary for picamera2, which is installed via apt and not via pip.
+
+
 ### Updades and regular reboots
 
 ```sh

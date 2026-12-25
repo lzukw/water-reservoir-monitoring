@@ -1,0 +1,19 @@
+[project]
+name = "water-reservoir-monitoring"
+version = "0.1.0"
+description = "Distributed system for monitoring a water reservoir with cameras and sensors"
+readme = "README.md"
+requires-python = ">=3.11"
+# Note: picamera2 is NOT listed here because it cannot be installed via pip/uv
+# on a Raspberry Pi. It is already installed as a system package.
+# Create the venv with: uv venv --system-site-packages
+# Then run: uv sync
+dependencies = [
+    "redis>=5.0.0",
+    "opencv-python>=4.8.0",
+    "numpy>=1.24.0",
+    "flask>=3.0.0",
+    "croniter>=2.0.0",
+    "openpyxl>=3.1.0",
+    "typing-extensions>=4.0.0",
+]

@@ -93,6 +93,12 @@ def parse_args() -> argparse.Namespace:
         help="CSV-File for storing water meter values (Default: '../../data/water-meter/sensor-data.csv')",
     )
     parser.add_argument(
+        "--max-download-size-mb",
+        type=float,
+        default=50.0,
+        help="Maximum allowed download size in MB for camera image zip downloads. (Default: 50.0)",
+    )
+    parser.add_argument(
         "--log-level",
         type=str,
         default="INFO",
@@ -133,6 +139,7 @@ logger.info(
 )
 logger.info("Water-level CSV file: %s", ARGS.water_level_csv_file)
 logger.info("Water-meter CSV file: %s", ARGS.water_meter_csv_file)
+logger.info("Max download size: %.1f MB", ARGS.max_download_size_mb)
 logger.info("Log level: %s", LOG_LEVEL)
 
 
@@ -328,6 +335,41 @@ def camera_history():
         image_filename=closest_image_filename,
         image_timestamp=convert_to_isoformat_with_z(closest_image_timestamp),
     )
+
+
+@app.route("/camera/history/download-info")
+def camera_history_download_info():
+    """Return JSON with count and total size of images that would be included
+    in a zip download for the selected camera and time range. Used by the
+    frontend to show a confirmation popup before starting the download."""
+    camera_numbers = camera_data.get_camera_numbers()
+    if not camera_numbers:
+        return {"error": "No camera available"}, 404
+
+    requested_camera = request.args.get("camera", default=str(camera_numbers[0]))
+    try:
+        camera_number = int(requested_camera)
+    except (TypeError, ValueError):
+        return {"error": "Invalid camera"}, 400
+    if camera_number not in camera_numbers:
+        return {"error": "Camera not available"}, 404
+
+    start_dt, end_dt = parse_utc_timestamp_range(
+        request.args.get("start-utc-timestamp"),
+        request.args.get("end-utc-timestamp"),
+    )
+
+    count, total_bytes = camera_data.get_download_info(camera_number, start_dt, end_dt)
+    total_mb = total_bytes / (1024 * 1024)
+    max_mb = ARGS.max_download_size_mb
+
+    return {
+        "count": count,
+        "total_bytes": total_bytes,
+        "total_mb": round(total_mb, 2),
+        "max_mb": max_mb,
+        "exceeds_limit": total_mb > max_mb,
+    }
 
 
 @app.route("/camera/history/download")

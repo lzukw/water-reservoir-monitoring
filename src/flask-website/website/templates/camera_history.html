@@ -4,7 +4,7 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>{{ page_title }}</title>
-    <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/css/bootstrap.min.css" rel="stylesheet" />
+    <link href="{{ url_for('static', filename='bootstrap.min.css') }}" rel="stylesheet" />
     <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}" />
   </head>
   <body>
@@ -72,7 +72,7 @@
             <input id="download-end-utc-timestamp" type="hidden" name="end-utc-timestamp" value="" />
 
             <div class="col-md-2 d-grid">
-              <button type="submit" class="btn btn-outline-secondary">Download</button>
+              <button type="button" id="download-button" class="btn btn-outline-secondary">Download</button>
             </div>
           </form>
           <div class="small text-muted mt-2">
@@ -96,6 +96,27 @@
       </div>
       {% endif %}
     </div>
+
+    <!-- Download confirmation modal -->
+    <div class="modal fade" id="download-confirm-modal" tabindex="-1" aria-labelledby="download-confirm-modal-label" aria-hidden="true">
+      <div class="modal-dialog">
+        <div class="modal-content">
+          <div class="modal-header">
+            <h5 class="modal-title" id="download-confirm-modal-label">Confirm download</h5>
+            <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>
+          </div>
+          <div class="modal-body">
+            <p id="download-info-text">Loading...</p>
+            <p id="download-warning-text" class="text-danger fw-bold" style="display: none;"></p>
+          </div>
+          <div class="modal-footer">
+            <button type="button" class="btn btn-secondary" data-bs-dismiss="modal">Cancel</button>
+            <button type="button" class="btn btn-primary" id="download-confirm-ok">OK</button>
+          </div>
+        </div>
+      </div>
+    </div>
+    <script src="{{ url_for('static', filename='bootstrap.bundle.min.js') }}"></script>
     <script>
       (function () {
         document.querySelectorAll('[data-local-timestamp]').forEach((element) => {
@@ -174,7 +195,8 @@
     <script>
       (function () {
         const downloadForm = document.getElementById('download-form');
-        if (!downloadForm) {
+        const downloadButton = document.getElementById('download-button');
+        if (!downloadForm || !downloadButton) {
           return;
         }
 
@@ -182,6 +204,12 @@
         const endInput = document.getElementById('download-end-input');
         const startUtcInput = document.getElementById('download-start-utc-timestamp');
         const endUtcInput = document.getElementById('download-end-utc-timestamp');
+
+        const modalElement = document.getElementById('download-confirm-modal');
+        const modal = new bootstrap.Modal(modalElement);
+        const infoText = document.getElementById('download-info-text');
+        const warningText = document.getElementById('download-warning-text');
+        const okButton = document.getElementById('download-confirm-ok');
 
         function localInputToUtcIso(input) {
           if (!input || !input.value) {
@@ -195,13 +223,69 @@
           return parsed.toISOString();
         }
 
-        downloadForm.addEventListener('submit', function () {
+        function updateUtcInputs() {
           if (startUtcInput) {
             startUtcInput.value = localInputToUtcIso(startInput);
           }
           if (endUtcInput) {
             endUtcInput.value = localInputToUtcIso(endInput);
           }
+        }
+
+        downloadButton.addEventListener('click', async function () {
+          updateUtcInputs();
+
+          const camera = downloadForm.querySelector('input[name="camera"]').value;
+          const startUtc = startUtcInput ? startUtcInput.value : '';
+          const endUtc = endUtcInput ? endUtcInput.value : '';
+
+          const params = new URLSearchParams({ camera: camera });
+          if (startUtc) params.set('start-utc-timestamp', startUtc);
+          if (endUtc) params.set('end-utc-timestamp', endUtc);
+
+          infoText.textContent = 'Loading...';
+          warningText.style.display = 'none';
+          warningText.textContent = '';
+          okButton.style.display = 'none';
+          modal.show();
+
+          try {
+            const response = await fetch(
+              '{{ url_for("camera_history_download_info") }}?' + params.toString()
+            );
+            if (!response.ok) {
+              const err = await response.json().catch(() => ({}));
+              infoText.textContent = err.error || 'Error fetching download info.';
+              return;
+            }
+            const data = await response.json();
+
+            if (data.count === 0) {
+              infoText.textContent = 'No images available for the selected period.';
+              return;
+            }
+
+            infoText.textContent =
+              data.count + ' image(s), total size: ' + data.total_mb + ' MB ' +
+              '(limit: ' + data.max_mb + ' MB)';
+
+            if (data.exceeds_limit) {
+              warningText.textContent =
+                'Download size exceeds the limit of ' + data.max_mb + ' MB. ' +
+                'Please select a smaller time range.';
+              warningText.style.display = 'block';
+              okButton.style.display = 'none';
+            } else {
+              okButton.style.display = 'inline-block';
+            }
+          } catch (err) {
+            infoText.textContent = 'Error fetching download info: ' + err.message;
+          }
+        });
+
+        okButton.addEventListener('click', function () {
+          modal.hide();
+          downloadForm.submit();
         });
       })();
     </script>

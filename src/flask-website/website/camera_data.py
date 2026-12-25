@@ -216,6 +216,29 @@ class CameraData:
             self._logger.error(f"Error reading image file '{file_path}': {e}")
             return None
 
+    def get_download_info(self, camera_number: int, start_timestamp: datetime, end_timestamp: datetime) -> tuple[int, int]:
+        """Return (count, total_size_bytes) for all images of the given camera whose timestamp
+        is between start_timestamp and end_timestamp (inclusive). Returns (0, 0) if no images
+        are available in the given range. Naive timestamps are assumed to be UTC; if
+        end_timestamp is before start_timestamp, the two are swapped."""
+        if start_timestamp.tzinfo is None:
+            start_timestamp = start_timestamp.replace(tzinfo=UTC)
+        if end_timestamp.tzinfo is None:
+            end_timestamp = end_timestamp.replace(tzinfo=UTC)
+        if end_timestamp < start_timestamp:
+            start_timestamp, end_timestamp = end_timestamp, start_timestamp
+
+        selected_images = [
+            (timestamp, filepath)
+            for timestamp, filepath in self._get_image_files_with_timestamps(camera_number)
+            if start_timestamp <= timestamp <= end_timestamp
+        ]
+        if not selected_images:
+            return (0, 0)
+
+        total_size = sum(filepath.stat().st_size for _, filepath in selected_images)
+        return (len(selected_images), total_size)
+
     def create_zip_of_images(self, camera_number: int, start_timestamp: datetime, end_timestamp: datetime) -> bytes | None:
         """Create a zip-file containing all images of the given camera whose timestamp is
         between start_timestamp and end_timestamp (inclusive), and return it as bytes.

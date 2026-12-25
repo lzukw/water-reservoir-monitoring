@@ -53,6 +53,57 @@ echo "redis-server started (pid $REDIS_PID):"
 echo "  - listening on ALL interfaces (0.0.0.0 and ::), port $PORT"
 echo "  - protected-mode no, no password (unprotected - trusted LAN only!)"
 echo "  - persistence off (nothing written to disk)"
+
+# Wait for redis to be ready
+echo "Waiting for redis-server to be ready..."
+for i in $(seq 1 30); do
+    if redis-cli -p "$PORT" ping >/dev/null 2>&1; then
+        break
+    fi
+    sleep 0.2
+done
+
+# Populate with dummy data
+echo "Populating dummy data..."
+python3 - "$PORT" <<'EOF'
+import sys
+import random
+from datetime import UTC, datetime
+
+port = int(sys.argv[1])
+
+try:
+    import redis
+    import cv2
+    import numpy as np
+except ImportError as e:
+    print(f"WARNING: Required Python packages not available: {e}")
+    print("Skipping dummy data population.")
+    print("Install with: pip install redis opencv-python numpy")
+    sys.exit(0)
+
+r = redis.Redis(host="127.0.0.1", port=port)
+timestamp = datetime.now(UTC).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+# Camera images: solid color JPEGs with random colors
+for cam in range(3):
+    color = (random.randint(0, 255), random.randint(0, 255), random.randint(0, 255))
+    img = np.full((480, 640, 3), color, dtype=np.uint8)
+    _, encoded = cv2.imencode(".jpg", img)
+    r.hset(f"cam:{cam}", mapping={"timestamp": timestamp, "value": encoded.tobytes()})
+    print(f"  cam:{cam} -> color RGB{color}")
+
+# Water level
+r.hset("water-level", mapping={"timestamp": timestamp, "value": 1.23})
+print(f"  water-level -> 1.23")
+
+# Water meter
+r.hset("water-meter", mapping={"timestamp": timestamp, "value": 5000})
+print(f"  water-meter -> 5000")
+
+print(f"Dummy data stored with timestamp: {timestamp}")
+EOF
+
 echo "Press Ctrl+C (or send SIGINT/SIGTERM to this script) to stop the server."
 
 wait "$REDIS_PID"

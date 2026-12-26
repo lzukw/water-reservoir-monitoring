@@ -26,3 +26,4 @@ data/water-level/*
 !data/water-level/.gitkeep
 data/water-meter/*
 !data/water-meter/.gitkeep
+data/test-data

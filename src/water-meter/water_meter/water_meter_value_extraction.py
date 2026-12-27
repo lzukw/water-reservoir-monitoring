@@ -1,10 +1,10 @@
 import json
 import logging
-import random
+import math
 from collections.abc import Sequence
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, NamedTuple
 
 import cv2
 import numpy as np
@@ -13,11 +13,6 @@ from .redis_client import RedisClient, RedisHash
 
 __all__ = ["WaterMeterValueExtraction", "WaterMeterValueExtractionState"]
 
-DEFAULT_ALLOWED_CHANGE_FACTOR = (
-    5.0  # Allowable factor for change in meter value based on estimated change
-)
-DEFAULT_APPROX_DAILY_CONSUMPTION = 200.0
-DEFAULT_MIN_ACCURACY = 0.9
 DEFAULT_METER_WRAP_AROUND = 10000000.0
 
 JSON_KEY_PRESELECT_IMAGE_FILEPATH = "preselect_image_filepath"
@@ -31,6 +26,63 @@ DEFAULT_RANSAC_REPROJ_THRESHOLD = 5.0
 
 DIGITS_IMAGE_WIDTH = 800
 
+SECONDS_PER_DAY: float = 86400.0
+
+CLAHE_CLIP_LIMIT: float = 2.0
+CLAHE_TILE_GRID_SIZE: tuple[int, int] = (8, 8)
+SKEW_ANGLE_RANGE: float = 10.0
+SKEW_ANGLE_STEP: float = 0.1
+ADAPTIVE_THRESH_BLOCK_SIZE: int = 75
+ADAPTIVE_THRESH_CONSTANT: int = 15
+
+INNER_ROI_MIN_CONTOUR_AREA = 100  # ignore speckle noise when building the outer hull
+INNER_ROI_MIN_ASPECT_RATIO = 3.0  # width/height: a digit row is clearly wider than tall
+INNER_ROI_MAX_ASPECT_RATIO = 12.0  # ... but not an arbitrarily thin stripe (noise)
+INNER_ROI_MIN_EXTENT = 0.70  # hull area / bounding-rect area; 1.0 == perfect rectangle
+INNER_ROI_MIN_WIDTH_PX = 100  # absolute minimum width for meaningful OCR
+INNER_ROI_MIN_HEIGHT_PX = 20  # absolute minimum digit height for meaningful OCR
+INNER_ROI_MIN_WIDTH_FRACTION = 0.5  # the digit row should fill most of the ROI width
+INNER_ROI_MIN_HEIGHT_FRACTION = 0.1  # ... and a reasonable part of the ROI height
+INNER_ROI_MIN_INK_FRACTION = 0.02  # at least some ink must be present
+INNER_ROI_MAX_INK_FRACTION = (
+    0.45  # a digit row never fills most of the image (noise/inverted)
+)
+
+
+# Fixed height for the scaled inner_ROI (must match the digit-templates,
+# otherwise the templates do not fit the scaled inner_ROIs).
+INNER_ROI_TARGET_HEIGHT: int = 128
+
+# Default folder with the digit-templates (one binary image per digit 0-9,
+# named <digit>.png or template-<digit>.png): the "digit-templates" folder
+# inside this module.
+DEFAULT_DIGIT_TEMPLATES_FOLDER: Path = Path(__file__).resolve().parent / "digit-templates"
+
+# Default minimum confidence (0-100) a template match must reach for the
+# extracted value to be accepted.
+DEFAULT_MIN_CONFIDENCE: float = 70.0
+
+# Default maximum allowed spread (max y - min y) of the match y-positions, in
+# percent of the digit-template height; a larger spread means rollers between
+# valid positions. 8.0% corresponds to 6 px at a template height of 77 px.
+DEFAULT_MAX_Y_OFFSET_PERCENT: float = 8.0
+
+# Number of digits in the water-meter digit row.
+METER_DIGIT_COUNT: int = 6
+
+# A candidate patch must contain at least this fraction of ink pixels (and at
+# most MAX_PATCH_INK_FRACTION) to be considered as a digit match. This
+# excludes background patches, which would otherwise produce meaningless
+# TM_CCOEFF_NORMED scores (zero-variance patches).
+MIN_PATCH_INK_FRACTION: float = 0.02
+MAX_PATCH_INK_FRACTION: float = 0.90
+
+# Non-maximum suppression: a candidate is suppressed when its rectangle
+# overlaps an already accepted match with an IoU (intersection over union)
+# above this threshold. Overlapping detections of the same physical digit
+# have a high IoU; adjacent digits hardly overlap at all.
+NMS_IOU_THRESHOLD: float = 0.3
+
 # Reference images are downscaled on load so that their largest side is at most
 # this many pixels. The camera images are typically 640x480, so a much larger
 # reference image only wastes CPU and memory during SIFT feature extraction
@@ -43,6 +95,15 @@ DEFAULT_MAX_FEATURES = 2000
 WaterMeterValueExtractionState = Literal["open", "error"]
 
 
+class DigitMatch(NamedTuple):
+    """A single digit-template match in the binary digits-ROI."""
+
+    digit: int
+    score: float  # raw TM_CCOEFF_NORMED score (-1..1)
+    x: int  # top-left corner in digits-ROI coordinates
+    y: int
+
+
 class WaterMeterValueExtraction:
     def __init__(
         self,
@@ -52,9 +113,9 @@ class WaterMeterValueExtraction:
         ref_image_json_path: Path,
         store_redis_key_cam: str | None = None,
         wrap_around_value: float = DEFAULT_METER_WRAP_AROUND,
-        min_accuracy: float = DEFAULT_MIN_ACCURACY,
-        approx_daily_consumption: float = DEFAULT_APPROX_DAILY_CONSUMPTION,
-        allowed_change_factor: float = DEFAULT_ALLOWED_CHANGE_FACTOR,
+        digit_templates_folder: Path | None = None,
+        min_confidence: float = DEFAULT_MIN_CONFIDENCE,
+        max_y_offset_percent: float = DEFAULT_MAX_Y_OFFSET_PERCENT,
         log_level: int = logging.INFO,
     ):
         self._redis_client: RedisClient = redis_client
@@ -130,9 +191,37 @@ class WaterMeterValueExtraction:
         self._store_redis_key_cam: str | None = store_redis_key_cam
 
         self._wrap_around_value: float = wrap_around_value
-        self._min_accuracy: float = min_accuracy
-        self._allowed_change_factor = allowed_change_factor
-        self._approx_daily_consumption = approx_daily_consumption
+
+        # Digit-templates for the template-matching OCR. They never change,
+        # so they are loaded once here and reused for every camera frame.
+        if digit_templates_folder is None:
+            digit_templates_folder = DEFAULT_DIGIT_TEMPLATES_FOLDER
+        assert 0.0 <= min_confidence <= 100.0, (
+            f"min_confidence must be between 0 and 100, got {min_confidence}"
+        )
+        assert 0.0 <= max_y_offset_percent <= 100.0, (
+            f"max_y_offset_percent must be between 0 and 100, "
+            f"got {max_y_offset_percent}"
+        )
+        self._min_confidence: float = min_confidence
+        self._max_y_offset_percent: float = max_y_offset_percent
+        self._templates: dict[int, np.ndarray] = self._load_digit_templates(
+            digit_templates_folder
+        )
+        template_h, template_w = next(iter(self._templates.values())).shape
+        self._template_height: int = template_h
+        self._template_width: int = template_w
+        # Convert the percentage to pixels using the actual template height.
+        self._max_y_offset_px: int = round(
+            self._max_y_offset_percent / 100.0 * template_h
+        )
+        self._logger.info(
+            f"Loaded {len(self._templates)} digit-templates from "
+            f"'{digit_templates_folder}' (size {template_w}x{template_h} px), "
+            f"min-confidence: {self._min_confidence}, "
+            f"max-y-offset: {self._max_y_offset_percent}% "
+            f"({self._max_y_offset_px} px)"
+        )
 
         self._last_meter_value: RedisHash = RedisHash(
             datetime.now(UTC).isoformat(timespec="milliseconds").replace("+00:00", "Z"),
@@ -196,10 +285,16 @@ class WaterMeterValueExtraction:
                 "Cannot store ROI-image to Redis: Redis client is not connected."
             )
 
-    def _extract_roi_from_frame(self, camera_img: np.ndarray) -> np.ndarray | None:
+    def _extract_roi_from_frame(
+        self, camera_img: np.ndarray
+    ) -> tuple[np.ndarray | None, np.ndarray]:
         """Extract the ROI containing the digits of the water-meter from the
         camera-image. Details to this Image-Processing-Step can be found in
-        `Experiments/040_feature-matching_filter-matches-to-same-points.ipynb`"""
+        `Experiments/040_feature-matching_filter-matches-to-same-points.ipynb`
+        and in `Experiments/170_water-meter-kalman.py`
+        Returns the the ROI as binaray image (or None if extracting fails) and
+        an image that can be stored in Redis for debugging.
+        """
         self._logger.debug("Projecting camera-image onto preselect-image")
         preselect_img = self._project_image(
             camera_img,
@@ -209,7 +304,7 @@ class WaterMeterValueExtraction:
             DEFAULT_RANSAC_REPROJ_THRESHOLD,
         )
         if preselect_img is None:
-            return None
+            return None, camera_img
         self._logger.debug(
             "Projecting preselect-image onto reference-image (meter-dial-image)"
         )
@@ -217,38 +312,364 @@ class WaterMeterValueExtraction:
             preselect_img, self._ref_img, self._ref_kp, self._ref_desc, 3.0
         )
         if meter_dial_img is None:
-            return None
+            return None, preselect_img
 
-        # Cut out roi, resize to desired size and return the result.
-        x1, y1, w, h = self._roi
-        x2, y2 = x1 + w, y1 + h
-        digits_img = meter_dial_img[y1 : y2 + 1, x1 : x2 + 1]
-        new_size = (DIGITS_IMAGE_WIDTH, round(DIGITS_IMAGE_WIDTH / w * h))
+        # Cut out outer roi, resize to desired size.
+        roi_x, roi_y, roi_w, roi_h = self._roi
+        x2, y2 = roi_x + roi_w, roi_y + roi_h
+        digits_img = meter_dial_img[roi_y : y2 + 1, roi_x : x2 + 1]
+        # The following image-processing steps require a single-channel
+        # (grayscale) image.
+        if digits_img.ndim == 3:
+            conversion_code = (
+                cv2.COLOR_BGRA2GRAY if digits_img.shape[2] == 4 else cv2.COLOR_BGR2GRAY
+            )
+            digits_img = cv2.cvtColor(digits_img, conversion_code)
+        new_size = (DIGITS_IMAGE_WIDTH, round(DIGITS_IMAGE_WIDTH / roi_w * roi_h))
         resized_digits_img = cv2.resize(digits_img, new_size)
-        return resized_digits_img
 
-    def _extract_value_from_roi(self, frame_np: np.ndarray) -> tuple[float, float]:
-        """Extracts the water meter value from the given frame. Returns a tuple of (extracted_value, accuracy)."""
-
-        # TODO: For now, this is just a simulation. In a real implementation
-        _ = frame_np  # This is just to avoid unused variable warning. In a real implementation, this would be used for image processing.
-        time_diff = datetime.now(UTC) - datetime.fromisoformat(
-            self._last_meter_value.timestamp
+        # Contrast normalization
+        sigma = max(1.0, min(resized_digits_img.shape[:2]) * 0.02)
+        blurred = cv2.GaussianBlur(resized_digits_img, (0, 0), sigma)
+        blurred_min = np.min(blurred)
+        blurred_max = np.max(blurred)
+        normalized_float = (resized_digits_img.astype(np.float32) - blurred_min) / (
+            blurred_max - blurred_min
         )
-        simulated_value_change = (
-            time_diff.total_seconds()
-            / (24 * 3600)
-            * self._approx_daily_consumption
-            * random.uniform(0.9, 1.1)
-        )  # Simulate a value change of about 200 units per day with some randomness
-        extracted_value: float = (
-            self._last_meter_value.value + simulated_value_change
-        ) % self._wrap_around_value
-        accuracy: float = random.uniform(
-            0.8, 1.0
-        )  # Simulate an accuracy between 80% and 100%
+        normalized = np.clip(normalized_float * 255, 0, 255).astype(np.uint8)
+        # CLAHE Histogram-Normalization on small Tiles
+        clahe = cv2.createCLAHE(
+            clipLimit=CLAHE_CLIP_LIMIT, tileGridSize=CLAHE_TILE_GRID_SIZE
+        )
+        contrast_enhanced = clahe.apply(normalized)
 
-        return extracted_value, accuracy
+        # Skew-angle-estimation
+        reversed = np.bitwise_not(contrast_enhanced)
+        reversed_h, reversed_w = reversed.shape
+        best_angle, best_score = 0.0, -1.0
+        for angle in np.arange(
+            -SKEW_ANGLE_RANGE, SKEW_ANGLE_RANGE + SKEW_ANGLE_STEP, SKEW_ANGLE_STEP
+        ):
+            M = cv2.getRotationMatrix2D((reversed_w / 2, reversed_h / 2), angle, 1.0)
+            rot = cv2.warpAffine(
+                reversed,
+                M,
+                (reversed_w, reversed_h),
+                flags=cv2.INTER_LINEAR,
+                borderValue=0,
+            )
+            # Biggest variance in pixel-row-sums means horizontally aligned digit-image
+            score = rot.sum(axis=1).astype(np.float64).var()
+            if score > best_score:
+                best_score = score
+                best_angle = angle
+
+        # Rotate with this skew-angle
+        enhanced_h, enhanced_w = contrast_enhanced.shape[:2]
+        M = cv2.getRotationMatrix2D((enhanced_w / 2, enhanced_h / 2), best_angle, 1.0)
+        border = 255 if contrast_enhanced.ndim == 2 else (255, 255, 255)
+        rot = cv2.warpAffine(
+            contrast_enhanced,
+            M,
+            (enhanced_w, enhanced_h),
+            flags=cv2.INTER_CUBIC,
+            borderValue=border,
+        )
+        angle_rad = math.radians(abs(best_angle))
+        sin_a, cos_a = math.sin(angle_rad), math.cos(angle_rad)
+        cw = enhanced_w * cos_a - enhanced_h * sin_a
+        ch = enhanced_h * cos_a - enhanced_w * sin_a
+        x0 = round((enhanced_w - cw) / 2)
+        y0 = round((enhanced_h - ch) / 2)
+        deskewed = rot[y0 : y0 + round(ch), x0 : x0 + round(cw)]
+
+        # Binarization:
+        # THRESH_BINARY_INV: pixels<=threshold become 255 (ink = dark digits),
+        # pixels > threshold become 0 (background).
+        deskewed_binary = cv2.adaptiveThreshold(
+            deskewed,
+            255,
+            cv2.ADAPTIVE_THRESH_GAUSSIAN_C,
+            cv2.THRESH_BINARY_INV,
+            ADAPTIVE_THRESH_BLOCK_SIZE,
+            ADAPTIVE_THRESH_CONSTANT,
+        )
+
+        # Inner-ROI-Extraction using contours
+        # 1. Find contours in binary image
+        contours, _ = cv2.findContours(
+            deskewed_binary, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE
+        )
+        contours = [
+            c for c in contours if cv2.contourArea(c) >= INNER_ROI_MIN_CONTOUR_AREA
+        ]
+        if not contours:
+            self._logger.debug("Could not find Contours in extracted outer ROI.")
+            return None, deskewed_binary
+
+        visualized_img: np.ndarray = cv2.cvtColor(deskewed_binary, cv2.COLOR_GRAY2BGR)
+        cv2.drawContours(visualized_img, contours, -1, (255, 0, 0), 2)
+
+        # 2. Find convex hull around contours
+        outer_hull = cv2.convexHull(np.vstack([c.reshape(-1, 2) for c in contours]))
+        cv2.polylines(
+            visualized_img, [outer_hull], isClosed=True, color=(0, 255, 0), thickness=2
+        )
+
+        # 3. Bounding rectangle of outer hull
+        inner_x, inner_y, inner_w, inner_h = cv2.boundingRect(outer_hull)
+        cv2.rectangle(
+            visualized_img,
+            (inner_x, inner_y),
+            (inner_x + inner_w, inner_y + inner_h),
+            (0, 0, 255),
+            2,
+        )
+
+        aspect_ratio = inner_w / inner_h
+        extent = cv2.contourArea(outer_hull) / (
+            inner_w * inner_h
+        )  # rectangle-similarity of the hull
+        ink_fraction = (deskewed_binary == 255).mean()
+        binary_h, binary_w = deskewed_binary.shape
+
+        if not (
+            INNER_ROI_MIN_ASPECT_RATIO <= aspect_ratio <= INNER_ROI_MAX_ASPECT_RATIO
+        ):
+            self._logger.debug(
+                f"Inner-Roi-Extraction: aspect ratio w/h = {aspect_ratio:.2f} "
+                f"(expected {INNER_ROI_MIN_ASPECT_RATIO}..{INNER_ROI_MAX_ASPECT_RATIO})"
+            )
+            return None, visualized_img
+
+        if extent < INNER_ROI_MIN_EXTENT:
+            self._logger.debug(
+                "Inner-Roi-Extraction: Ratio between convex-hull-area and "
+                "convex-hull-bounding-rectangle too small: "
+                f"extent = {extent:.2f} (expected >= {INNER_ROI_MIN_EXTENT})"
+            )
+            return None, visualized_img
+
+        if not (
+            inner_w >= INNER_ROI_MIN_WIDTH_PX
+            and inner_w >= INNER_ROI_MIN_WIDTH_FRACTION * binary_w
+        ):
+            self._logger.debug(
+                "Inner-Roi-Extraction: Width of inner ROI not plausible: "
+                f"w = {inner_w}px ({inner_w / binary_w:.0%} of image width; expected >= "
+                f"{INNER_ROI_MIN_WIDTH_PX}px and >= {INNER_ROI_MIN_WIDTH_FRACTION:.0%})"
+            )
+            return None, visualized_img
+
+        if not (
+            inner_h >= INNER_ROI_MIN_HEIGHT_PX
+            and inner_h >= INNER_ROI_MIN_HEIGHT_FRACTION * binary_h
+        ):
+            self._logger.debug(
+                "Inner-Roi-Extraction: Height of inner ROI not plausible: "
+                f"h = {inner_h}px ({inner_h / binary_h:.0%} of image height; expected >= "
+                f"{INNER_ROI_MIN_HEIGHT_PX}px and >= {INNER_ROI_MIN_HEIGHT_FRACTION:.0%})"
+            )
+            return None, visualized_img
+
+        if not (
+            INNER_ROI_MIN_INK_FRACTION <= ink_fraction <= INNER_ROI_MAX_INK_FRACTION
+        ):
+            self._logger.debug(
+                "Inner-Roi-Extraction: Ink fraction not plausible: "
+                f"ink = {ink_fraction:.1%} of all pixels (expected "
+                f"{INNER_ROI_MIN_INK_FRACTION:.0%}..{INNER_ROI_MAX_INK_FRACTION:.0%})"
+            )
+            return None, visualized_img
+
+        # Now cut inner ROI
+        inner_ROI = deskewed_binary[
+            inner_y : inner_y + inner_h, inner_x : inner_x + inner_w
+        ]
+        visualized_img = visualized_img[
+            inner_y : inner_y + inner_h, inner_x : inner_x + inner_w
+        ]
+
+        # Scale to the height the digit-templates were created with, preserving
+        # aspect ratio. INTER_AREA avoids aliasing when downscaling, INTER_CUBIC
+        # is used when upscaling.
+        if inner_h != INNER_ROI_TARGET_HEIGHT:
+            scale = INNER_ROI_TARGET_HEIGHT / inner_h
+            scaled_w = max(1, round(inner_w * scale))
+            interpolation = cv2.INTER_AREA if scale < 1.0 else cv2.INTER_CUBIC
+            inner_ROI = cv2.resize(
+                inner_ROI,
+                (scaled_w, INNER_ROI_TARGET_HEIGHT),
+                interpolation=interpolation,
+            )
+            visualized_img = cv2.resize(
+                visualized_img,
+                (scaled_w, INNER_ROI_TARGET_HEIGHT),
+                interpolation=interpolation,
+            )
+            # re-binarize: interpolation introduces gray values, threshold back to 0/255
+            _, inner_ROI = cv2.threshold(inner_ROI, 127, 255, cv2.THRESH_BINARY)
+        return inner_ROI, visualized_img
+
+    def _load_digit_templates(
+        self, templates_folder: Path
+    ) -> dict[int, np.ndarray]:
+        """Load the digit templates 0-9 from templates_folder. Accepts
+        template-<digit>.png (as written by
+        Experiments/120_create-digit-templates.py) or <digit>.png. All
+        templates must have the same size. Templates are loaded as grayscale
+        and re-binarized at 127 on load."""
+        templates: dict[int, np.ndarray] = {}
+        for digit in range(10):
+            path: Path | None = None
+            for name in (f"{digit}.png", f"template-{digit}.png"):
+                candidate = templates_folder / name
+                if candidate.is_file():
+                    path = candidate
+                    break
+            assert path is not None, (
+                f"Template for digit {digit} not found in '{templates_folder}' "
+                f"(expected {digit}.png or template-{digit}.png)"
+            )
+            img = cv2.imread(str(path), cv2.IMREAD_GRAYSCALE)
+            assert img is not None, f"Cannot open digit-template '{path}'"
+            _, img = cv2.threshold(img, 127, 255, cv2.THRESH_BINARY)
+            templates[digit] = img
+        sizes = {t.shape for t in templates.values()}
+        assert len(sizes) == 1, (
+            "Digit-templates have different sizes ("
+            + ", ".join(
+                f"{d}: {t.shape[1]}x{t.shape[0]}"
+                for d, t in sorted(templates.items())
+            )
+            + ") - all templates must have the same size"
+        )
+        return templates
+
+    def _find_best_matches(self, binary_digits_roi: np.ndarray) -> list[DigitMatch]:
+        """Greedy non-maximum-suppressed template matching (free recognition).
+
+        Slides every digit template over the binary digits-ROI and repeatedly
+        selects the globally best-scoring candidate, suppressing all
+        overlapping candidates (of every digit) around it, until
+        METER_DIGIT_COUNT matches are found or no valid candidates remain.
+        Details: Experiments/130_water-meter-value-with-template-matching.py
+
+        Returns the matches in selection order (best score first), NOT sorted
+        by x. (x, y) is the top-left corner of the match in digits-ROI
+        coordinates.
+        """
+        assert binary_digits_roi.ndim == 2, "Digits-ROI must be a grayscale image."
+        img_h, img_w = binary_digits_roi.shape
+        th, tw = self._template_height, self._template_width
+        if img_h < th or img_w < tw:
+            self._logger.debug(
+                f"Digits-ROI ({img_w}x{img_h}) is smaller than the "
+                f"templates ({tw}x{th})"
+            )
+            return []
+
+        # One match-result matrix per digit; entry (y, x) = score of the
+        # template placed with its top-left corner at (x, y).
+        results: dict[int, np.ndarray] = {}
+        for digit, tmpl in self._templates.items():
+            results[digit] = cv2.matchTemplate(
+                binary_digits_roi, tmpl, cv2.TM_CCOEFF_NORMED
+            )
+
+        # Exclude patches with too little / too much ink (a digit patch always
+        # contains ink; this also avoids zero-variance patches in
+        # TM_CCOEFF_NORMED). Patch ink sums are computed with the same
+        # sliding-window geometry via TM_CCORR with an all-ones template.
+        ink = (binary_digits_roi == 255).astype(np.float32)
+        ones = np.ones((th, tw), np.float32)
+        patch_ink_fraction = cv2.matchTemplate(ink, ones, cv2.TM_CCORR) / float(
+            tw * th
+        )
+        valid = (patch_ink_fraction >= MIN_PATCH_INK_FRACTION) & (
+            patch_ink_fraction <= MAX_PATCH_INK_FRACTION
+        )
+        for r in results.values():
+            r[~valid] = -np.inf
+            r[~np.isfinite(r)] = -np.inf  # NaN/inf -> invalid
+
+        out_h, out_w = next(iter(results.values())).shape
+        ys, xs = np.mgrid[0:out_h, 0:out_w].astype(np.float64)
+
+        matches: list[DigitMatch] = []
+        for _ in range(METER_DIGIT_COUNT):
+            best_score = -np.inf
+            best_digit = -1
+            best_x = best_y = 0
+            for digit, r in results.items():
+                flat = int(np.argmax(r))
+                score = float(r.flat[flat])
+                if score > best_score:
+                    best_score = score
+                    best_digit = digit
+                    best_y, best_x = divmod(flat, out_w)
+            if not np.isfinite(best_score):
+                break  # no valid candidates left
+            matches.append(DigitMatch(best_digit, best_score, best_x, best_y))
+
+            # Suppress all candidates (of every digit) whose rectangle
+            # overlaps the accepted rectangle too much (IoU > NMS_IOU_THRESHOLD).
+            for r in results.values():
+                inter_w = np.clip(
+                    np.minimum(xs + tw, best_x + tw) - np.maximum(xs, best_x), 0, None
+                )
+                inter_h = np.clip(
+                    np.minimum(ys + th, best_y + th) - np.maximum(ys, best_y), 0, None
+                )
+                inter = inter_w * inter_h
+                union = 2.0 * tw * th - inter
+                iou = inter / union
+                r[iou > NMS_IOU_THRESHOLD] = -np.inf
+
+        return matches
+
+    def _extract_value_from_roi(
+        self, binary_digits_roi: np.ndarray
+    ) -> tuple[float, float, float]:
+        """Extracts the water meter value from the given frame. Returns a tuple of:
+        - extracted_value,
+        - confidence for the extracted value in percent
+        - y-offset between digits as percentage of digits-height
+
+        Raw template matching (no plausibility- or Kalman-filter yet): the
+        best METER_DIGIT_COUNT non-overlapping digit-template matches are
+        selected greedily over the whole digits-ROI. The value is the matched
+        digits joined in order of their x-position, the confidence is the
+        worst (minimum) per-match confidence and the y-offset is the spread
+        (max y - min y) of the match y-positions, relative to the
+        digit-template height.
+
+        If fewer than METER_DIGIT_COUNT digits could be matched, returns
+        (0.0, -1.0, 100.0); the negative confidence marks the result as
+        invalid."""
+        matches = self._find_best_matches(binary_digits_roi)
+        if len(matches) < METER_DIGIT_COUNT:
+            self._logger.debug(
+                f"Could only match {len(matches)} of {METER_DIGIT_COUNT} digits"
+            )
+            return 0.0, -1.0, 100.0
+
+        # Order matches by x-position -> digit order of the value
+        ordered = sorted(matches, key=lambda m: m.x)
+        digits_word = "".join(str(m.digit) for m in ordered)
+        # Per-match confidence: TM_CCOEFF_NORMED score (-1..1) clipped to
+        # [0, 1] and scaled to 0..100 percent.
+        confidences = [float(np.clip(m.score, 0.0, 1.0) * 100.0) for m in ordered]
+        confidence = min(confidences)
+        y_spread_px = max(m.y for m in ordered) - min(m.y for m in ordered)
+        y_offset_percent = y_spread_px / self._template_height * 100.0
+        value = float(int(digits_word))
+        self._logger.debug(
+            f"Extracted value {value:.0f} from digits '{digits_word}': "
+            f"confidence {confidence:.1f}%, y-offset {y_offset_percent:.1f}% "
+            f"({y_spread_px}px)"
+        )
+        return value, confidence, y_offset_percent
 
     def extract_and_store_value(self):
         """Reads the latest frame from Redis, extracts the water meter value, and stores it back to Redis.
@@ -266,37 +687,27 @@ class WaterMeterValueExtraction:
             return
 
         # Extract ROI with digits from the image
-        digits_image = self._extract_roi_from_frame(camera_image)
-        if digits_image is None:
+        binary_digits_roi, visualized_image = self._extract_roi_from_frame(camera_image)
+        # Store the digits-image as new "Camera"-Image, if desired.
+        self._store_extracted_roi_as_camimage_to_redis(
+            frame_timestamp, visualized_image
+        )
+
+        if binary_digits_roi is None:
             self._logger.debug("Could not extract digits-ROI from camera-image")
             return
 
-        # Store the digits-image as new "Camera"-Image, if desired.
-        self._store_extracted_roi_as_camimage_to_redis(frame_timestamp, digits_image)
-
         # Get Meter-Value as float from the digits-image
-        extracted_value, accuracy = self._extract_value_from_roi(digits_image)
+        extracted_value, confidence, y_offset_percent = self._extract_value_from_roi(binary_digits_roi)
 
-        # Check for accuracy: If the accuracy of the extracted value is below the threshold, skip storing it.
-        if accuracy < self._min_accuracy:
+        # A negative confidence marks an unreadable ROI (fewer than
+        # METER_DIGIT_COUNT digits could be matched); there is no usable
+        # value to store. The min-confidence and max-y-offset thresholds are
+        # not enforced here yet.
+        if confidence < 0.0:
             self._logger.debug(
-                f"Extracted value {extracted_value} from frame at {frame_timestamp} has low accuracy ({accuracy:.2f}). Skipping storage."
-            )
-            return
-
-        # Check for plausibility: The extracted value should not be less than the last stored value unless it has wrapped around.
-        change = (
-            extracted_value - self._last_meter_value.value
-        ) % self._wrap_around_value
-        time_diff = datetime.fromisoformat(frame_timestamp) - datetime.fromisoformat(
-            self._last_meter_value.timestamp
-        )
-        estimated_change = (
-            time_diff.total_seconds() / (24 * 3600) * self._approx_daily_consumption
-        )  # Estimate change based on time difference and expected daily usage
-        if not 0 <= change <= estimated_change * self._allowed_change_factor:
-            self._logger.info(
-                f"Extracted value {extracted_value} from frame at {frame_timestamp} is not plausible. Skipping storage. Change: {change}, Estimated Change: {estimated_change}, Allowed Factor: {DEFAULT_ALLOWED_CHANGE_FACTOR}"
+                f"Extracted value not stored: digits-ROI unreadable "
+                f"(confidence {confidence:.1f}%, y-offset {y_offset_percent:.1f}%)"
             )
             return
 
@@ -311,6 +722,7 @@ class WaterMeterValueExtraction:
         """Detect SIFT keypoints and descriptors in img. If the image has an
         alpha channel, it is used as a mask restricting the keypoint centers
         (not the surrounding descriptor region)."""
+        # if alpha-channel is present: Use it as mask
         mask = img[:, :, 3] if img.ndim == 3 and img.shape[2] == 4 else None
         return self._feature_extractor.detectAndCompute(img, mask=mask)
 

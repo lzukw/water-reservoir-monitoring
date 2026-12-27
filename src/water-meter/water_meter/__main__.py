@@ -6,6 +6,7 @@ import argparse
 import asyncio
 import logging
 import sys
+from pathlib import Path
 
 from .redis_client import RedisClient
 from .water_meter_value_extraction import WaterMeterValueExtraction
@@ -19,8 +20,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--period",
         type=float,
-        default=5.0,
-        help="Delay between read attempts in seconds. (Default: 5.0)",
+        default=10.0,
+        help="Delay between read attempts in seconds. (Default: 10.0)",
     )
     parser.add_argument(
         "--redis-server",
@@ -83,26 +84,29 @@ def parse_args() -> argparse.Namespace:
         help="Wrap-around value for the water meter. (Default: 1000000.0)",
     )
     parser.add_argument(
-        "--min-accuracy",
-        type=float,
-        default=0.9,
-        help="Minimum accepted OCR/reading accuracy. (Default: 0.9)",
+        "--digit-templates-folder",
+        type=Path,
+        default=None,
+        help="Folder with the digit-templates (one image per digit 0-9, named "
+        "<digit>.png or template-<digit>.png). (Default: the 'digit-templates' "
+        "folder inside the water_meter module)",
     )
     parser.add_argument(
-        "--approx-daily-consumption",
+        "--min-confidence",
         type=float,
-        default=200.0,
-        help="Appriximate daily water-consumption in m³. Used for plausability-check of read meter-value.",
+        default=70.0,
+        metavar="PERCENT",
+        help="Minimum confidence (0-100) every template match must reach for "
+        "the extracted value to be accepted. (Default: 70.0)",
     )
     parser.add_argument(
-        "--allowed-change-factor",
+        "--max-y-offset",
         type=float,
-        default=5.0,
-        help=(
-            "Based on the approx. daily consumption a maximum allowed increase in the read "
-            "meter-value is calculated with this factor. Used for plausability-check of "
-            "read meter-value. Default: 5.0"
-        ),
+        default=8.0,
+        metavar="PERCENT",
+        help="Maximum allowed spread (max y - min y) of the match y-positions, "
+        "in percent of the digit-template height; a larger spread means "
+        "rollers between valid positions. (Default: 8.0)",
     )
     parser.add_argument(
         "--log-level",
@@ -110,7 +114,12 @@ def parse_args() -> argparse.Namespace:
         default="INFO",
         help="Logging level (DEBUG, INFO, WARNING, ERROR, CRITICAL)",
     )
-    return parser.parse_args()
+    args = parser.parse_args()
+    if not 0.0 <= args.min_confidence <= 100.0:
+        parser.error("--min-confidence must be between 0 and 100")
+    if not 0.0 <= args.max_y_offset <= 100.0:
+        parser.error("--max-y-offset must be between 0 and 100")
+    return args
 
 
 ARGS = parse_args()
@@ -124,7 +133,7 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 logger.info(
-    f"Parameters for Water Meter Value Extraction: Minimum Accuracy: {ARGS.min_accuracy:.2f}, Period: {ARGS.period:.2f} seconds, Wrap-Around Value: {ARGS.wrap_around_value:.2f}"
+    f"Parameters for Water Meter Value Extraction: Period: {ARGS.period:.2f} seconds, Wrap-Around Value: {ARGS.wrap_around_value:.2f}"
 )
 logger.info(f"Redis-Server and -port: {ARGS.redis_server}:{ARGS.redis_port}")
 logger.info(
@@ -164,9 +173,9 @@ async def main():
         ref_image_json_path=ARGS.reference_image_jsonfile,
         store_redis_key_cam=f"{ARGS.redis_key_camera}:{ARGS.store_camera_number}",
         wrap_around_value=ARGS.wrap_around_value,
-        min_accuracy=ARGS.min_accuracy,
-        approx_daily_consumption=ARGS.approx_daily_consumption,
-        allowed_change_factor=ARGS.allowed_change_factor,
+        digit_templates_folder=ARGS.digit_templates_folder,
+        min_confidence=ARGS.min_confidence,
+        max_y_offset_percent=ARGS.max_y_offset,
         log_level=ARGS.log_level.upper(),
     )
 

@@ -103,6 +103,18 @@ def parse_args() -> argparse.Namespace:
         help="Amplitude of the random noise added to the test-image before storing it. (Default: 5)",
     )
     parser.add_argument(
+        "--min-confidence",
+        type=float,
+        default=60.0,
+        help="--min-confidence argument passed to the water_meter module. The test-image's worst digit match scores ~68-70%%, so the default must be below that. (Default: 60.0)",
+    )
+    parser.add_argument(
+        "--max-y-offset",
+        type=float,
+        default=20.0,
+        help="--max-y-offset argument (percent of digit-template height) passed to the water_meter module. The test-image's digit y-positions spread ~14-16%% (one outlier digit), so the default must be above that. (Default: 20.0)",
+    )
+    parser.add_argument(
         "--log-level",
         type=str,
         default="INFO",
@@ -261,8 +273,12 @@ def main() -> int:
                         str(ARGS.period),
                         "--reference-image-jsonfile",
                         "./water_meter/reference_images.json",
+                        "--min-confidence",
+                        str(ARGS.min_confidence),
+                        "--max-y-offset",
+                        str(ARGS.max_y_offset),
                         "--log-level",
-                        ARGS.log_level.upper(),
+                        "DEBUG",
                     ],
                     cwd=WATER_METER_DIR,
                     stdout=module_log,

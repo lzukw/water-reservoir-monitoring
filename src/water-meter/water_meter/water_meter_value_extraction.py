@@ -56,7 +56,9 @@ INNER_ROI_TARGET_HEIGHT: int = 128
 # Default folder with the digit-templates (one binary image per digit 0-9,
 # named <digit>.png or template-<digit>.png): the "digit-templates" folder
 # inside this module.
-DEFAULT_DIGIT_TEMPLATES_FOLDER: Path = Path(__file__).resolve().parent / "digit-templates"
+DEFAULT_DIGIT_TEMPLATES_FOLDER: Path = (
+    Path(__file__).resolve().parent / "digit-templates"
+)
 
 # Default minimum confidence (0-100) a template match must reach for the
 # extracted value to be accepted.
@@ -511,9 +513,7 @@ class WaterMeterValueExtraction:
             _, inner_ROI = cv2.threshold(inner_ROI, 127, 255, cv2.THRESH_BINARY)
         return inner_ROI, visualized_img
 
-    def _load_digit_templates(
-        self, templates_folder: Path
-    ) -> dict[int, np.ndarray]:
+    def _load_digit_templates(self, templates_folder: Path) -> dict[int, np.ndarray]:
         """Load the digit templates 0-9 from templates_folder. Accepts
         template-<digit>.png (as written by
         Experiments/120_create-digit-templates.py) or <digit>.png. All
@@ -539,8 +539,7 @@ class WaterMeterValueExtraction:
         assert len(sizes) == 1, (
             "Digit-templates have different sizes ("
             + ", ".join(
-                f"{d}: {t.shape[1]}x{t.shape[0]}"
-                for d, t in sorted(templates.items())
+                f"{d}: {t.shape[1]}x{t.shape[0]}" for d, t in sorted(templates.items())
             )
             + ") - all templates must have the same size"
         )
@@ -583,9 +582,7 @@ class WaterMeterValueExtraction:
         # sliding-window geometry via TM_CCORR with an all-ones template.
         ink = (binary_digits_roi == 255).astype(np.float32)
         ones = np.ones((th, tw), np.float32)
-        patch_ink_fraction = cv2.matchTemplate(ink, ones, cv2.TM_CCORR) / float(
-            tw * th
-        )
+        patch_ink_fraction = cv2.matchTemplate(ink, ones, cv2.TM_CCORR) / float(tw * th)
         valid = (patch_ink_fraction >= MIN_PATCH_INK_FRACTION) & (
             patch_ink_fraction <= MAX_PATCH_INK_FRACTION
         )
@@ -698,17 +695,36 @@ class WaterMeterValueExtraction:
             return
 
         # Get Meter-Value as float from the digits-image
-        extracted_value, confidence, y_offset_percent = self._extract_value_from_roi(binary_digits_roi)
+        extracted_value, confidence, y_offset_percent = self._extract_value_from_roi(
+            binary_digits_roi
+        )
 
         # A negative confidence marks an unreadable ROI (fewer than
         # METER_DIGIT_COUNT digits could be matched); there is no usable
-        # value to store. The min-confidence and max-y-offset thresholds are
-        # not enforced here yet.
+        # value to store
+        proceed: bool = True
         if confidence < 0.0:
             self._logger.debug(
-                f"Extracted value not stored: digits-ROI unreadable "
+                f"Extracted value not stored: digits-ROI unreadable (not enough digits found: )"
                 f"(confidence {confidence:.1f}%, y-offset {y_offset_percent:.1f}%)"
             )
+            proceed = False
+
+        if confidence < self._min_confidence:
+            self._logger.debug(
+                "Extracted value not stored: Confidence not good enough:"
+                f"(confidence {confidence:.1f}% is smaller than {self._min_confidence:.1f}"
+            )
+            proceed = False
+
+        if y_offset_percent > self._max_y_offset_percent:
+            self._logger.debug(
+                f"Extracted value not stored: y-offset of digits too large: "
+                f"(y-offset is {y_offset_percent:.1f}% is greater than {self._max_y_offset_percent:.1f}%)"
+            )
+            proceed = False
+
+        if not proceed:
             return
 
         # store the new value in Redis and update the last stored value

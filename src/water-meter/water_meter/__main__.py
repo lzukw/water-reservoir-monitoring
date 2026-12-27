@@ -102,11 +102,11 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--max-y-offset",
         type=float,
-        default=8.0,
+        default=10.0,
         metavar="PERCENT",
         help="Maximum allowed spread (max y - min y) of the match y-positions, "
         "in percent of the digit-template height; a larger spread means "
-        "rollers between valid positions. (Default: 8.0)",
+        "rollers between valid positions. (Default: 10.0)",
     )
     parser.add_argument(
         "--log-level",

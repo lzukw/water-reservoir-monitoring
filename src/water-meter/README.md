@@ -5,8 +5,8 @@ One of the cameras films the water-meter, which meters the amount of water flowi
 1. Reads the latest camera-image (JPEG bytes) from the Redis RAM database (key `cam:<camera-number>`).
 2. Extracts the ROI with the digits of the meter: SIFT feature-matching against a reference image, filtering to distinct matches, homography via RANSAC, perspective-warp of the camera image and cutting out the ROI defined in the reference-image JSON.
 3. Stores the extracted digits-image as a new "camera-image" in Redis (key `cam:<store-camera-number>`), so it can be viewed like any other camera stream.
-4. Extracts the meter-value from the digits-image.
-5. Checks accuracy and plausibility (the value may only increase by a plausible amount since the last stored value, considering the wrap-around). Only then is it stored in Redis (key `water-meter`) together with the frame timestamp.
+4. Extracts the meter-value from the digits-image by template matching (one binary template per digit 0-9, greedy non-maximum-suppressed matching over the whole digits-ROI).
+5. Applies quality gates (minimum per-digit match confidence, maximum y-spread of the digit positions) and passes readable values to the Kalman filter (see below), which bootstraps itself, gates each measurement by plausibility (NIS) and smooths the value. Only the filtered value of an accepted measurement is stored in Redis (key `water-meter`) together with the frame timestamp; while bootstrapping, on rejection, or after a reset nothing is stored.
 
 ## Running
 
@@ -26,9 +26,9 @@ All options can be listed with `python3 -m water_meter --help`.
 
 | Argument | Default | Meaning |
 |---|---|---|
-| `--redis-server` | `main-raspberry-pi` | DNS name or IP of the Redis server |
+| `--redis-server` | `127.0.0.1` | DNS name or IP of the Redis server |
 | `--redis-port` | `6379` | Port of the Redis server |
-| `--period` | `5.0` | Delay between read attempts in seconds |
+| `--period` | `20.0` | Delay between read attempts in seconds |
 | `--redis-key-camera` | `cam` | First part of the input camera key; the full key is `<redis-key-camera>:<camera-number>` (e.g. `cam:0`) |
 | `--camera-number` | `0` | Camera number of the water-meter camera |
 | `--store-camera-number` | `2` | Camera number under which the extracted digits-image is stored (e.g. `cam:2`) |
@@ -36,11 +36,26 @@ All options can be listed with `python3 -m water_meter --help`.
 | `--redis-hashkey-timestamp` | `timestamp` | Hash field for the timestamp (used for all keys) |
 | `--redis-hashkey-value` | `value` | Hash field for the value (JPEG bytes for camera keys, float for the meter key) |
 | `--reference-image-jsonfile` | `./water_meter/reference_images.json` | JSON file describing the reference image (see below) |
-| `--wrap-around-value` | `1000000.0` | Value at which the meter reading wraps around to 0 |
-| `--min-accuracy` | `0.9` | Minimum accepted accuracy of a read value; lower values are not stored |
-| `--approx-daily-consumption` | `200.0` | Approximate daily water consumption in m³, used for the plausibility check |
-| `--allowed-change-factor` | `5.0` | Allowed factor on top of the estimated consumption increase before a value is rejected as implausible |
+| `--meter-number-of-digits` | `6` | Number of digits of the meter digit row; the wrap-around value is 10^n (max value 10^n - 1) |
+| `--nominal-consume-per-day` | `200.0` | Approximate daily consumption in counts/day, used by the Kalman filter for the bootstrap bound and the initial rate uncertainty |
+| `--digit-templates-folder` | module `digit-templates/` | Folder with the digit-templates (one image per digit 0-9, named `<digit>.png` or `template-<digit>.png`) |
+| `--min-confidence` | `65.0` | Minimum confidence (0-100) every template match must reach for the extracted value to be accepted |
+| `--max-y-offset` | `15.0` | Maximum allowed spread (max y - min y) of the match y-positions, in percent of the digit-template height |
 | `--log-level` | `INFO` | Logging level (DEBUG, INFO, WARNING, ERROR, CRITICAL) |
+
+## Kalman filter (plausibility check and smoothing)
+
+Readable values are passed to a constant-velocity Kalman filter (`water_meter/kalman_filter.py`, state `x = [value, rate]` in counts and counts/s; the rate does a random walk). The filter runs a bootstrap state machine:
+
+- **uninitialized**: the first readable value starts the bootstrap window.
+- **bootstrapping**: a new reading joins the window when its wrap-aware increase since every window reading (and since the prior level of a previous filter run, if any) is plausible: `0 <= dv <= K(dt)` with `K(dt) = ceil(nominal_consume_per_day * dt_days * handshake_safety) + handshake_margin` (`dv = 0` allowed, so a steady meter bootstraps fine). After `bootstrap_readings` (default 3) consecutive plausible readings the filter is initialized (value = latest reading, rate = nominal consumption with large initial uncertainty). An implausible reading restarts the window with that reading and counts as a rejection.
+- **tracking**: each measurement is gated by its normalized innovation squared (`NIS <= gate_sigma^2`, default 3.0² ≈ 99.7%). Accepted measurements update the filter and their filtered value is stored; rejected measurements are not stored and count as rejections. A single gross misread thus costs nothing; small misreads inside the gate are damped by the Kalman gain.
+
+After `max_rejections` (default 15) consecutive rejections, or a gap since the last accepted value > `max_gap_minutes` (default 60 min), the state resets to `uninitialized` and the bootstrap restarts. The last accepted level is kept as prior level for the next bootstrap (a pending-mode reset forgets it as escape hatch against permanent lock-in). The meter wrap-around is handled wrap-aware during bootstrap; in tracking, post-wrap values are rejected until the reset re-seeds with the small values.
+
+Only `--meter-number-of-digits` (wrap-around = 10^digits) and `--nominal-consume-per-day` are exposed as command-line arguments; the remaining filter parameters use the defaults in `kalman_filter.py` (`handshake_safety=5.0`, `handshake_margin=1.0`, `measurement_sigma=2.0` counts, `rate_drift_per_day=1000.0`, `gate_sigma=3.0`, `max_rejections=15`, `max_gap_minutes=60.0`, `bootstrap_readings=3`).
+
+All values are in **counts** (on this meter 1 count = 1 m³, but the module is kept unit-agnostic).
 
 ## Redis data layout
 
@@ -48,7 +63,7 @@ Each key is a Redis hash with two fields (`timestamp`, `value` by default):
 
 - `cam:0` — input: latest camera-image of the water-meter as JPEG bytes (written by the camera process)
 - `cam:2` — output: extracted digits-ROI as JPEG bytes (written by this module)
-- `water-meter` — output: extracted meter-value as float
+- `water-meter` — output: Kalman-filtered meter-value as float (only accepted measurements are stored; gaps during bootstrap, rejection or reset are expected)
 
 ## Reference image
 
@@ -87,15 +102,21 @@ This ROI is a bit bigger than the digits: On a first intent only the box contain
 
 `water-reservoir-water-meter.service` starts the process automatically on system startup. Adjust `WorkingDirectory` and the arguments in `ExecStart` to your setup (note: the shipped example still contains arguments like `--rois` that this module does not accept — remove them).
 
-## Integration test
+## Tests
 
-`src/tests/040_test_water_meter_module.py` runs the whole chain locally: it starts its own redis-server on localhost, stores a water-meter photo as `cam:0`, starts the module as a subprocess, displays the resulting `cam:2` digits-image and prints the `water-meter` value from Redis until a duration elapses:
+- `src/tests/045_test_kalman_filter.py` — unit test of the Kalman filter state machine (bootstrap, NIS gate, resets, wrap-around, rate convergence) with synthetic measurements; no Redis or camera needed:
 
-```bash
-cd path/to/water-reservoir-monitoring
-.venv/bin/python src/tests/040_test_water_meter_module.py --duration 30
-```
+  ```bash
+  .venv/bin/python src/tests/045_test_kalman_filter.py
+  ```
+
+- `src/tests/040_test_water_meter_module.py` — integration test of the whole chain: starts its own redis-server on localhost (via `010_start_test-redis-server.sh` with the `no-dummy` flag, so the script's dummy data does not pollute the observations), stores a noisy water-meter photo as `cam:0`, starts the module as a subprocess, displays the resulting `cam:2` digits-image, prints the `water-meter` values from Redis, verifies from the module log that the Kalman filter reached `tracking`, and prints the logged filter states (filtered value and rate with their 1-sigma uncertainties). The default duration (180 s) is chosen so the 3-reading bootstrap completes and several measurements are accepted:
+
+  ```bash
+  cd path/to/water-reservoir-monitoring
+  .venv/bin/python src/tests/040_test_water_meter_module.py
+  ```
 
 ## Experiments
 
-The `Experiments/` folder contains the Jupyter notebooks (`010_`–`050_`) and image data used to develop the feature-matching / ROI-extraction pipeline, plus `200_Experiments-for-lightning` with photos for lighting experiments.
+The `Experiments/` folder contains the Jupyter notebooks (`010_`–`050_`, `180_`) and scripts (`100_`–`170_`) used to develop the feature-matching / ROI-extraction pipeline, the template-matching OCR (`130_`) and the Kalman filter (`170_`), plus `200_Experiments-for-lightning` with photos for lighting experiments.

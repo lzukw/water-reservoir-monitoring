@@ -656,8 +656,8 @@ def main(argv: list[str] | None = None) -> None:
     print(f"results: {csv_path}")
     print(f"recognition checks: min-confidence={min_confidence} %, max-y-offset={max_y_offset} px")
     print(
-        f"plausibility: rate={rate} m³/day, rel-tolerance={rel_tolerance}, "
-        f"abs-tolerance={abs_tolerance} m³"
+        f"plausibility: rate={rate} counts/day, rel-tolerance={rel_tolerance}, "
+        f"abs-tolerance={abs_tolerance} counts"
     )
     print(
         f"bootstrap: {min_start_images} consistent images needed, "

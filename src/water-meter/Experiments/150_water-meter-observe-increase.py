@@ -851,7 +851,7 @@ def main(argv: list[str] | None = None) -> None:
         f"chain-length={chain_length}, max-lost={max_lost}"
     )
     print(
-        f"candidate bound: rate={rate} m³/day, safety={safety}, margin={margin}; "
+        f"candidate bound: rate={rate} counts/day, safety={safety}, margin={margin}; "
         f"max-gap={max_gap_minutes} min, win-x={win_x} px, win-y={win_y} px"
     )
     print(
@@ -1127,7 +1127,7 @@ def main(argv: list[str] | None = None) -> None:
         print(
             f"observed: {first_anchor[1]} -> {anchor_value} "
             f"(+{increase} over {dt_hours:.1f} h"
-            + (f" = {increase / dt_hours * 24:.0f} m³/day)" if dt_hours > 0 else ")")
+            + (f" = {increase / dt_hours * 24:.0f} counts/day)" if dt_hours > 0 else ")")
         )
     else:
         print("WARNING: no anchor could be established")

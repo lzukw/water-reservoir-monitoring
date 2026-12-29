@@ -6,11 +6,15 @@
 #   - no configuration files are read or modified - all settings are passed as command-line arguments
 # The server is stopped automatically when this script is interrupted (Ctrl+C) or killed (SIGTERM/SIGINT).
 #
-# Usage: ./010_start_test-redis-server.sh [port]
+# Usage: ./010_start_test-redis-server.sh [port] [yes|no-dummy]
+#   2nd argument (default "yes"): populate dummy data (cam:0..2, water-level,
+#   water-meter). Pass "no-dummy" for tests that need a clean redis
+#   (e.g. 040_test_water_meter_module.py).
 
 set -u
 
 PORT="${1:-6379}"
+DUMMY_DATA="${2:-yes}"
 
 if ! command -v redis-server >/dev/null 2>&1; then
     echo "ERROR: 'redis-server' was not found - redis-server is not installed."
@@ -63,7 +67,8 @@ for i in $(seq 1 30); do
     sleep 0.2
 done
 
-# Populate with dummy data
+# Populate with dummy data (skipped when disabled via 2nd argument)
+if [ "$DUMMY_DATA" = "yes" ]; then
 echo "Populating dummy data..."
 python3 - "$PORT" <<'EOF'
 import sys
@@ -103,6 +108,9 @@ print(f"  water-meter -> 5000")
 
 print(f"Dummy data stored with timestamp: {timestamp}")
 EOF
+else
+echo "Skipping dummy data population (disabled via 2nd argument '$DUMMY_DATA')."
+fi
 
 echo "Press Ctrl+C (or send SIGINT/SIGTERM to this script) to stop the server."
 

@@ -8,6 +8,7 @@ import logging
 import sys
 from pathlib import Path
 
+from .kalman_filter import KalmanFilter
 from .redis_client import RedisClient
 from .water_meter_value_extraction import WaterMeterValueExtraction
 
@@ -20,8 +21,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--period",
         type=float,
-        default=10.0,
-        help="Delay between read attempts in seconds. (Default: 10.0)",
+        default=20.0,
+        help="Delay between read attempts in seconds. (Default: 20.0)",
     )
     parser.add_argument(
         "--redis-server",
@@ -78,10 +79,21 @@ def parse_args() -> argparse.Namespace:
         help="Filepath to json-File describing the Reference-Image (Filepath to image and ROI)",
     )
     parser.add_argument(
-        "--wrap-around-value",
+        "--meter-number-of-digits",
+        type=int,
+        default=6,
+        help="Number of digits of the water meter digit row; the wrap-around "
+        "value is 10^n (maximum meter value 10^n - 1). "
+        "(Default: 6 -> wrap-around at 1000000, maximum value 999999)",
+    )
+    parser.add_argument(
+        "--nominal-consume-per-day",
         type=float,
-        default=1000000.0,
-        help="Wrap-around value for the water meter. (Default: 1000000.0)",
+        default=200.0,
+        metavar="counts/day",
+        help="Approximate daily consumption (increase of the meter value), used "
+        "by the Kalman filter for the bootstrap handshake bound and the "
+        "initial rate uncertainty. (Default: 200.0)",
     )
     parser.add_argument(
         "--digit-templates-folder",
@@ -119,10 +131,17 @@ def parse_args() -> argparse.Namespace:
         parser.error("--min-confidence must be between 0 and 100")
     if not 0.0 <= args.max_y_offset <= 100.0:
         parser.error("--max-y-offset must be between 0 and 100")
+    if args.meter_number_of_digits < 1:
+        parser.error("--meter-number-of-digits must be >= 1")
+    if args.nominal_consume_per_day < 0.0:
+        parser.error("--nominal-consume-per-day must be >= 0")
     return args
 
 
 ARGS = parse_args()
+
+# The wrap-around value follows from the number of meter digits: 10^digits.
+WRAP_AROUND_VALUE: int = 10**ARGS.meter_number_of_digits
 
 logging.basicConfig(
     stream=sys.stdout,
@@ -133,7 +152,9 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 logger.info(
-    f"Parameters for Water Meter Value Extraction: Period: {ARGS.period:.2f} seconds, Wrap-Around Value: {ARGS.wrap_around_value:.2f}"
+    f"Parameters for Water Meter Value Extraction: Period: {ARGS.period:.2f} seconds, "
+    f"meter digits: {ARGS.meter_number_of_digits} (wrap-around value: {WRAP_AROUND_VALUE}), "
+    f"nominal consumption: {ARGS.nominal_consume_per_day:.1f}/day"
 )
 logger.info(f"Redis-Server and -port: {ARGS.redis_server}:{ARGS.redis_port}")
 logger.info(
@@ -166,16 +187,25 @@ async def main():
         log_level=ARGS.log_level.upper(),
     )
 
+    # Initialize the Kalman filter for plausibility-checking and smoothing
+    # the extracted values
+    kalman_filter = KalmanFilter(
+        wrap_around_value=WRAP_AROUND_VALUE,
+        nominal_consume_per_day=ARGS.nominal_consume_per_day,
+        log_level=ARGS.log_level.upper(),
+    )
+
     water_meter_value_extractor = WaterMeterValueExtraction(
         redis_client=redis_client,
         redis_key_cam=f"{ARGS.redis_key_camera}:{ARGS.camera_number}",
         redis_key_meter=ARGS.redis_key_water_meter,
+        meter_digits_count=ARGS.meter_number_of_digits,
         ref_image_json_path=ARGS.reference_image_jsonfile,
         store_redis_key_cam=f"{ARGS.redis_key_camera}:{ARGS.store_camera_number}",
-        wrap_around_value=ARGS.wrap_around_value,
         digit_templates_folder=ARGS.digit_templates_folder,
         min_confidence=ARGS.min_confidence,
         max_y_offset_percent=ARGS.max_y_offset,
+        kalman_filter=kalman_filter,
         log_level=ARGS.log_level.upper(),
     )
 

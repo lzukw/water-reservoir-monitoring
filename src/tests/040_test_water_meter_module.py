@@ -11,11 +11,14 @@ Steps:
    The water_meter-module reads the noisy test-image from Redis (key 'cam:0'),
    extracts the digits-ROI and the meter-value, and stores them in Redis
    (keys 'cam:2' and 'water-meter').
-4. For about --duration seconds (default 10s), read the extracted digits-images from
+4. For about --duration seconds (default 180s, so the Kalman filter completes its
+   3-reading bootstrap and reaches 'tracking'), read the extracted digits-images from
    Redis (key 'cam:2'), display them in an OpenCV window (if a GUI is available) and
    check their timestamps. Also read the extracted meter-values (key 'water-meter').
 5. Print all extracted meter-values and compare them with --expected-value
-   (default 843346, the value shown in the test-image).
+   (default 843346, the value shown in the test-image). Verify from the module log
+   that the Kalman filter reached 'tracking' and print the logged filter states
+   (filtered value and rate with their 1-sigma uncertainties).
 6. Stop the module and the redis-server after the duration.
 
 Run with the project virtualenv from the repository root, e.g.:
@@ -25,6 +28,7 @@ Run with the project virtualenv from the repository root, e.g.:
 import argparse
 import logging
 import os
+import re
 import signal
 import socket
 import subprocess
@@ -63,8 +67,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--duration",
         type=float,
-        default=60.0,
-        help="Total test duration in seconds. (Default: 60.0)",
+        default=180.0,
+        help="Total test duration in seconds; must be long enough for the Kalman filter's 3-reading bootstrap plus several accepted measurements. (Default: 180.0)",
     )
     parser.add_argument(
         "--period",
@@ -117,8 +121,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--log-level",
         type=str,
-        default="INFO",
-        help="Logging level (DEBUG, INFO, WARNING, ERROR, CRITICAL). (Default: 'INFO')",
+        default="DEBUG",
+        help="Logging level (DEBUG, INFO, WARNING, ERROR, CRITICAL). (Default: 'DEBUG')",
     )
     return parser.parse_args()
 
@@ -221,10 +225,13 @@ def main() -> int:
         redis_log_path = Path(tmpdir) / "redis-server.log"
         module_log_path = Path(tmpdir) / "water-meter-module.log"
 
-        # 1. Start local redis-server via the shell script
+        # 1. Start local redis-server via the shell script. The 2nd argument
+        # "no-dummy" skips the script's dummy-data population (cam:0..2,
+        # water-meter=5000, water-level), which other tests rely on but
+        # would pollute this test's observations.
         with redis_log_path.open("w") as redis_log:
             redis_proc = subprocess.Popen(
-                ["bash", str(START_REDIS_SCRIPT), str(port)],
+                ["bash", str(START_REDIS_SCRIPT), str(port), "no-dummy"],
                 stdout=redis_log,
                 stderr=subprocess.STDOUT,
                 start_new_session=True,
@@ -418,6 +425,37 @@ def main() -> int:
                     failures.append(
                         f"extracted meter-values {bad_values} do not match the expected value {ARGS.expected_value} "
                         f"(value shown in test-image '{TEST_IMAGE.name}')"
+                    )
+
+            # Kalman filter: verify from the module log that the bootstrap
+            # completed ('tracking' reached) and print the logged filter states
+            # (filtered value and rate with their 1-sigma uncertainties).
+            module_log_text = module_log_path.read_text()
+            kalman_state_lines = [
+                line for line in module_log_text.splitlines() if "counts/day" in line
+            ]
+            if "Bootstrap complete" not in module_log_text:
+                failures.append(
+                    "Kalman filter did not reach 'tracking' (no 'Bootstrap complete' "
+                    f"in the module log) within {ARGS.duration}s"
+                )
+            else:
+                logger.info(
+                    f"Kalman filter reached 'tracking' "
+                    f"({len(kalman_state_lines)} filter-state log lines)"
+                )
+                for line in kalman_state_lines:
+                    logger.info(f"Kalman state: {line.split('] ', 1)[-1]}")
+                rates = [
+                    float(m.group(1))
+                    for line in kalman_state_lines
+                    if (m := re.search(r"rate=(-?[\d.]+) \+/-", line))
+                ]
+                if rates:
+                    logger.info(
+                        f"Kalman rate trend (counts/day): first={rates[0]:.2f}, "
+                        f"last={rates[-1]:.2f} over {len(rates)} accepted measurements "
+                        f"(constant meter value -> rate converges toward 0, slowly at short periods)"
                     )
 
             if failures:

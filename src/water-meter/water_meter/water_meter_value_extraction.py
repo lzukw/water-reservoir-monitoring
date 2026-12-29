@@ -9,11 +9,13 @@ from typing import Any, Literal, NamedTuple
 import cv2
 import numpy as np
 
+from .kalman_filter import KalmanFilter
 from .redis_client import RedisClient, RedisHash
 
-__all__ = ["WaterMeterValueExtraction", "WaterMeterValueExtractionState"]
-
-DEFAULT_METER_WRAP_AROUND = 10000000.0
+__all__ = [
+    "WaterMeterValueExtraction",
+    "WaterMeterValueExtractionState",
+]
 
 JSON_KEY_PRESELECT_IMAGE_FILEPATH = "preselect_image_filepath"
 JSON_KEY_REF_IMAGE_FILEPATH = "reference_image_filepath"
@@ -25,8 +27,6 @@ MIN_MATCH_RATIO = 0.75
 DEFAULT_RANSAC_REPROJ_THRESHOLD = 5.0
 
 DIGITS_IMAGE_WIDTH = 800
-
-SECONDS_PER_DAY: float = 86400.0
 
 CLAHE_CLIP_LIMIT: float = 2.0
 CLAHE_TILE_GRID_SIZE: tuple[int, int] = (8, 8)
@@ -69,9 +69,6 @@ DEFAULT_MIN_CONFIDENCE: float = 70.0
 # valid positions. 8.0% corresponds to 6 px at a template height of 77 px.
 DEFAULT_MAX_Y_OFFSET_PERCENT: float = 8.0
 
-# Number of digits in the water-meter digit row.
-METER_DIGIT_COUNT: int = 6
-
 # A candidate patch must contain at least this fraction of ink pixels (and at
 # most MAX_PATCH_INK_FRACTION) to be considered as a digit match. This
 # excludes background patches, which would otherwise produce meaningless
@@ -112,17 +109,20 @@ class WaterMeterValueExtraction:
         redis_client: RedisClient,
         redis_key_cam: str,
         redis_key_meter: str,
+        meter_digits_count: int,
         ref_image_json_path: Path,
         store_redis_key_cam: str | None = None,
-        wrap_around_value: float = DEFAULT_METER_WRAP_AROUND,
         digit_templates_folder: Path | None = None,
         min_confidence: float = DEFAULT_MIN_CONFIDENCE,
         max_y_offset_percent: float = DEFAULT_MAX_Y_OFFSET_PERCENT,
+        kalman_filter: KalmanFilter | None = None,
         log_level: int = logging.INFO,
     ):
         self._redis_client: RedisClient = redis_client
         self._redis_key_cam: str = redis_key_cam
         self._redis_key_meter: str = redis_key_meter
+
+        self._meter_digits_count: int = meter_digits_count
 
         self._logger: logging.Logger = logging.getLogger(
             f"{__name__}.WaterMeterValueExtraction"
@@ -192,7 +192,9 @@ class WaterMeterValueExtraction:
         # as another camera-image to Redis.
         self._store_redis_key_cam: str | None = store_redis_key_cam
 
-        self._wrap_around_value: float = wrap_around_value
+        # Kalman filter for plausibility-checking and smoothing the extracted
+        # values
+        self._kalman_filter: KalmanFilter | None = kalman_filter
 
         # Digit-templates for the template-matching OCR. They never change,
         # so they are loaded once here and reused for every camera frame.
@@ -229,6 +231,8 @@ class WaterMeterValueExtraction:
             datetime.now(UTC).isoformat(timespec="milliseconds").replace("+00:00", "Z"),
             0.0,
         )
+        # Timestamp of the last frame that was taken into processing
+        self._last_processed_frame_timestamp: str | None = None
 
     @property
     def status(self) -> WaterMeterValueExtractionState:
@@ -272,13 +276,13 @@ class WaterMeterValueExtraction:
                 "Cannot store meter value to Redis: Redis client is not connected."
             )
 
-    def _store_extracted_roi_as_camimage_to_redis(
-        self, frame_timestamp: str, roi_img: np.ndarray
+    def _store_visualized_image_as_camimage_to_redis(
+        self, frame_timestamp: str, visualized_image: np.ndarray
     ) -> None:
         if self._store_redis_key_cam is None:
             return
         if self._redis_client.status == "connected":
-            _, encoded = cv2.imencode(".jpg", roi_img)
+            _, encoded = cv2.imencode(".jpg", visualized_image)
             self._redis_client.store_hash(
                 self._store_redis_key_cam, frame_timestamp, encoded.tobytes()
             )
@@ -409,19 +413,25 @@ class WaterMeterValueExtraction:
             self._logger.debug("Could not find Contours in extracted outer ROI.")
             return None, deskewed_binary
 
-        visualized_img: np.ndarray = cv2.cvtColor(deskewed_binary, cv2.COLOR_GRAY2BGR)
-        cv2.drawContours(visualized_img, contours, -1, (255, 0, 0), 2)
+        visualization_img: np.ndarray = cv2.cvtColor(
+            deskewed_binary, cv2.COLOR_GRAY2BGR
+        )
+        cv2.drawContours(visualization_img, contours, -1, (255, 0, 0), 2)
 
         # 2. Find convex hull around contours
         outer_hull = cv2.convexHull(np.vstack([c.reshape(-1, 2) for c in contours]))
         cv2.polylines(
-            visualized_img, [outer_hull], isClosed=True, color=(0, 255, 0), thickness=2
+            visualization_img,
+            [outer_hull],
+            isClosed=True,
+            color=(0, 255, 0),
+            thickness=2,
         )
 
         # 3. Bounding rectangle of outer hull
         inner_x, inner_y, inner_w, inner_h = cv2.boundingRect(outer_hull)
         cv2.rectangle(
-            visualized_img,
+            visualization_img,
             (inner_x, inner_y),
             (inner_x + inner_w, inner_y + inner_h),
             (0, 0, 255),
@@ -442,7 +452,7 @@ class WaterMeterValueExtraction:
                 f"Inner-Roi-Extraction: aspect ratio w/h = {aspect_ratio:.2f} "
                 f"(expected {INNER_ROI_MIN_ASPECT_RATIO}..{INNER_ROI_MAX_ASPECT_RATIO})"
             )
-            return None, visualized_img
+            return None, visualization_img
 
         if extent < INNER_ROI_MIN_EXTENT:
             self._logger.debug(
@@ -450,7 +460,7 @@ class WaterMeterValueExtraction:
                 "convex-hull-bounding-rectangle too small: "
                 f"extent = {extent:.2f} (expected >= {INNER_ROI_MIN_EXTENT})"
             )
-            return None, visualized_img
+            return None, visualization_img
 
         if not (
             inner_w >= INNER_ROI_MIN_WIDTH_PX
@@ -461,7 +471,7 @@ class WaterMeterValueExtraction:
                 f"w = {inner_w}px ({inner_w / binary_w:.0%} of image width; expected >= "
                 f"{INNER_ROI_MIN_WIDTH_PX}px and >= {INNER_ROI_MIN_WIDTH_FRACTION:.0%})"
             )
-            return None, visualized_img
+            return None, visualization_img
 
         if not (
             inner_h >= INNER_ROI_MIN_HEIGHT_PX
@@ -472,7 +482,7 @@ class WaterMeterValueExtraction:
                 f"h = {inner_h}px ({inner_h / binary_h:.0%} of image height; expected >= "
                 f"{INNER_ROI_MIN_HEIGHT_PX}px and >= {INNER_ROI_MIN_HEIGHT_FRACTION:.0%})"
             )
-            return None, visualized_img
+            return None, visualization_img
 
         if not (
             INNER_ROI_MIN_INK_FRACTION <= ink_fraction <= INNER_ROI_MAX_INK_FRACTION
@@ -482,13 +492,13 @@ class WaterMeterValueExtraction:
                 f"ink = {ink_fraction:.1%} of all pixels (expected "
                 f"{INNER_ROI_MIN_INK_FRACTION:.0%}..{INNER_ROI_MAX_INK_FRACTION:.0%})"
             )
-            return None, visualized_img
+            return None, visualization_img
 
         # Now cut inner ROI
         inner_ROI = deskewed_binary[
             inner_y : inner_y + inner_h, inner_x : inner_x + inner_w
         ]
-        visualized_img = visualized_img[
+        visualization_img = visualization_img[
             inner_y : inner_y + inner_h, inner_x : inner_x + inner_w
         ]
 
@@ -504,14 +514,14 @@ class WaterMeterValueExtraction:
                 (scaled_w, INNER_ROI_TARGET_HEIGHT),
                 interpolation=interpolation,
             )
-            visualized_img = cv2.resize(
-                visualized_img,
+            visualization_img = cv2.resize(
+                visualization_img,
                 (scaled_w, INNER_ROI_TARGET_HEIGHT),
                 interpolation=interpolation,
             )
             # re-binarize: interpolation introduces gray values, threshold back to 0/255
             _, inner_ROI = cv2.threshold(inner_ROI, 127, 255, cv2.THRESH_BINARY)
-        return inner_ROI, visualized_img
+        return inner_ROI, visualization_img
 
     def _load_digit_templates(self, templates_folder: Path) -> dict[int, np.ndarray]:
         """Load the digit templates 0-9 from templates_folder. Accepts
@@ -551,7 +561,7 @@ class WaterMeterValueExtraction:
         Slides every digit template over the binary digits-ROI and repeatedly
         selects the globally best-scoring candidate, suppressing all
         overlapping candidates (of every digit) around it, until
-        METER_DIGIT_COUNT matches are found or no valid candidates remain.
+        self._meter_digits_count matches are found or no valid candidates remain.
         Details: Experiments/130_water-meter-value-with-template-matching.py
 
         Returns the matches in selection order (best score first), NOT sorted
@@ -594,7 +604,7 @@ class WaterMeterValueExtraction:
         ys, xs = np.mgrid[0:out_h, 0:out_w].astype(np.float64)
 
         matches: list[DigitMatch] = []
-        for _ in range(METER_DIGIT_COUNT):
+        for _ in range(self._meter_digits_count):
             best_score = -np.inf
             best_digit = -1
             best_x = best_y = 0
@@ -626,7 +636,7 @@ class WaterMeterValueExtraction:
         return matches
 
     def _extract_value_from_roi(
-        self, binary_digits_roi: np.ndarray
+        self, binary_digits_roi: np.ndarray, visualization_image: np.ndarray
     ) -> tuple[float, float, float]:
         """Extracts the water meter value from the given frame. Returns a tuple of:
         - extracted_value,
@@ -634,20 +644,38 @@ class WaterMeterValueExtraction:
         - y-offset between digits as percentage of digits-height
 
         Raw template matching (no plausibility- or Kalman-filter yet): the
-        best METER_DIGIT_COUNT non-overlapping digit-template matches are
+        best self._meter_digits_count non-overlapping digit-template matches are
         selected greedily over the whole digits-ROI. The value is the matched
         digits joined in order of their x-position, the confidence is the
         worst (minimum) per-match confidence and the y-offset is the spread
         (max y - min y) of the match y-positions, relative to the
         digit-template height.
 
-        If fewer than METER_DIGIT_COUNT digits could be matched, returns
+        If fewer than self._meter_digits_count digits could be matched, returns
         (0.0, -1.0, 100.0); the negative confidence marks the result as
-        invalid."""
+        invalid.
+
+        Bounding-Boxes for the found best matches are drawn onto the
+        visualization.image."""
+
+        assert binary_digits_roi.shape[:2] == visualization_image.shape[:2]
+
         matches = self._find_best_matches(binary_digits_roi)
-        if len(matches) < METER_DIGIT_COUNT:
+
+        # Draw bounding-rectangles for found digit-matches onto the
+        # visualization_image
+        for match in matches:
+            cv2.rectangle(
+                visualization_image,
+                (match.x, match.y),
+                (match.x + self._template_width, match.y + self._template_height),
+                (0, 0, 255),  # red (BGR)
+                1,
+            )
+
+        if len(matches) < self._meter_digits_count:
             self._logger.debug(
-                f"Could only match {len(matches)} of {METER_DIGIT_COUNT} digits"
+                f"Could only match {len(matches)} of {self._meter_digits_count} digits"
             )
             return 0.0, -1.0, 100.0
 
@@ -670,24 +698,25 @@ class WaterMeterValueExtraction:
 
     def extract_and_store_value(self):
         """Reads the latest frame from Redis, extracts the water meter value, and stores it back to Redis.
-        This is only done, if the extracted value is accurate, plausible, and not a duplicate of the last stored value."""
+        This is only done, if the extracted value is accurate, plausible, and the frame was not already processed."""
         result = self._get_cam_frame_from_redis()
         if result is None:
             return
         frame_timestamp, camera_image = result
 
-        # Has this frame already been processed? If so, skip extraction to avoid duplicates.
-        if self._last_meter_value.timestamp == frame_timestamp:
+        # Has this frame already been processed? If so, skip extraction to avoid
+        # duplicates. Marked as processed immediately, so that frames which
+        # yield no storable value are not processed again either.
+        if self._last_processed_frame_timestamp == frame_timestamp:
             self._logger.debug(
                 f"Duplicate frame timestamp {frame_timestamp}. Skipping extraction."
             )
             return
+        self._last_processed_frame_timestamp = frame_timestamp
 
         # Extract ROI with digits from the image
-        binary_digits_roi, visualized_image = self._extract_roi_from_frame(camera_image)
-        # Store the digits-image as new "Camera"-Image, if desired.
-        self._store_extracted_roi_as_camimage_to_redis(
-            frame_timestamp, visualized_image
+        binary_digits_roi, visualization_image = self._extract_roi_from_frame(
+            camera_image
         )
 
         if binary_digits_roi is None:
@@ -695,12 +724,18 @@ class WaterMeterValueExtraction:
             return
 
         # Get Meter-Value as float from the digits-image
+        # visualization_image gets bounding-rectabgles for matches.
         extracted_value, confidence, y_offset_percent = self._extract_value_from_roi(
-            binary_digits_roi
+            binary_digits_roi, visualization_image
+        )
+
+        # Store the digits-image as new "Camera"-Image, if desired.
+        self._store_visualized_image_as_camimage_to_redis(
+            frame_timestamp, visualization_image
         )
 
         # A negative confidence marks an unreadable ROI (fewer than
-        # METER_DIGIT_COUNT digits could be matched); there is no usable
+        # self._meter_digits_count digits could be matched); there is no usable
         # value to store
         proceed: bool = True
         if confidence < 0.0:
@@ -727,8 +762,27 @@ class WaterMeterValueExtraction:
         if not proceed:
             return
 
+        # Kalman filter: bootstrap state machine, NIS plausibility gate and
+        # smoothing. step() returns the filtered value, or None while
+        # bootstrapping, on rejection, or on a state reset -- then nothing
+        # is stored.
+        value_to_store = extracted_value
+        if self._kalman_filter is not None:
+            measurement_time = datetime.fromisoformat( frame_timestamp)
+            filtered_value = self._kalman_filter.step(
+                measurement_time, extracted_value
+            )
+            if filtered_value is None:
+                self._logger.debug(
+                    f"Extracted value {extracted_value:.0f} not stored: Kalman "
+                    f"filter state '{self._kalman_filter.state}' returned no "
+                    f"value (bootstrap pending, NIS rejection, or reset)"
+                )
+                return
+            value_to_store = filtered_value
+
         # store the new value in Redis and update the last stored value
-        new_water_meter_value = RedisHash(frame_timestamp, extracted_value)
+        new_water_meter_value = RedisHash(frame_timestamp, value_to_store)
         self._last_meter_value = new_water_meter_value
         self._store_meter_value_to_redis(new_water_meter_value)
 

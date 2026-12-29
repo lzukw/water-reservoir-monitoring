@@ -13,7 +13,7 @@ MemoryMax=512M
 OOMPolicy=stop
 # Adjust path and commandline-arguments!
 WorkingDirectory=/home/pi/water-reservoir-monitoring/src/water-meter
-ExecStart=/usr/bin/env python3 -m water_meter --wrap-around-value=1000000.0 --approx-daily-consumption=200.0 --camera-number=0 --store-camera-number=2 --redis-server=127.0.0.1  --log-level=INFO
+ExecStart=/usr/bin/env python3 -m water_meter --period=20 --camera-number=0 --store-camera-number=2  --nominal-consume-per-day=200.0 --min-confidence=70.0 --max-y-offset=10.0 --redis-server=127.0.0.1 --log-level=INFO
 Restart=always
 RestartSec=5
 
